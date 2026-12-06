@@ -118,6 +118,7 @@ type scanOpts struct {
 	httpAuth            string
 	httpTokenEnv        string
 	httpKeyEnv          string
+	httpKeyFile         string
 	httpTimeout         time.Duration
 	httpRetryMaxElapsed time.Duration
 	httpBatchSize       int
@@ -125,6 +126,7 @@ type scanOpts struct {
 	httpGzip            bool
 
 	deviceIDEnv string
+	scanLockDir string
 }
 
 func registerScanFlags(fs *flag.FlagSet, o *scanOpts) {
@@ -155,6 +157,7 @@ func registerScanFlags(fs *flag.FlagSet, o *scanOpts) {
 	fs.StringVar(&o.httpAuth, "http-auth", "none", "auth mode for --output=http: none, bearer, hmac-sha256")
 	fs.StringVar(&o.httpTokenEnv, "http-token-env", "", "env var holding the bearer token (for --http-auth=bearer)")
 	fs.StringVar(&o.httpKeyEnv, "http-hmac-key-env", "", "env var holding the HMAC shared secret (for --http-auth=hmac-sha256)")
+	fs.StringVar(&o.httpKeyFile, "http-hmac-key-file", "", "mode-0600 file holding the HMAC shared secret (alternative to --http-hmac-key-env)")
 	fs.DurationVar(&o.httpTimeout, "http-timeout", 30*time.Second, "per-request timeout for --output=http")
 	fs.DurationVar(&o.httpRetryMaxElapsed, "http-retry-max-elapsed", 10*time.Minute, "run-wide retry budget for transient HTTP failures (0 disables)")
 	fs.IntVar(&o.httpBatchSize, "http-batch-size", 500, "records per POST for --output=http")
@@ -163,6 +166,7 @@ func registerScanFlags(fs *flag.FlagSet, o *scanOpts) {
 
 	fs.StringVar(&o.deviceIDEnv, "device-id-env", "",
 		"env var holding a stable opaque endpoint/device id (e.g. set by MDM, EDR, or a provisioning script); populates endpoint.device_id when set")
+	fs.StringVar(&o.scanLockDir, "scan-lock-dir", "", "optional lock path in a trusted directory; skip successfully if it already exists")
 }
 
 // runScan executes the scan subcommand. Returns the process exit code.
@@ -190,6 +194,22 @@ func runScan(args []string) int {
 		return 2
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if o.scanLockDir != "" {
+		release, err := acquireScanLock(o.scanLockDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "scan lock:", err)
+			return 2
+		}
+		if release == nil {
+			fmt.Fprintln(os.Stderr, "another Bumblebee run holds the scan lock; skipping")
+			return 0
+		}
+		defer release()
+	}
+
 	roots, diagNotes, err := resolveRoots(o.profile, o.roots, rootsOpts{AllUsers: o.allUsers, Excludes: o.excludes})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
@@ -210,11 +230,16 @@ func runScan(args []string) int {
 	if retryBudget == 0 {
 		retryBudget = -1
 	}
+	if ctx.Err() != nil {
+		fmt.Fprintln(os.Stderr, "scan interrupted before opening output")
+		return 1
+	}
 	recordsW, closeFn, err := openSink(o.outputDest, o.outputFile, o.appendFile, sinkHTTPOpts{
 		URL:             o.httpURL,
 		AuthMode:        o.httpAuth,
 		TokenEnv:        o.httpTokenEnv,
 		KeyEnv:          o.httpKeyEnv,
+		KeyFile:         o.httpKeyFile,
 		Timeout:         o.httpTimeout,
 		RetryMaxElapsed: retryBudget,
 		RunID:           runID,
@@ -249,15 +274,6 @@ func runScan(args []string) int {
 		Endpoint:       ep,
 		Profile:        o.profile,
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		cancel()
-	}()
 
 	cfg := scanner.Config{
 		Profile:      o.profile,
