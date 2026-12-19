@@ -127,6 +127,8 @@ type scanOpts struct {
 
 	deviceIDEnv string
 	scanLockDir string
+
+	quiet bool
 }
 
 func registerScanFlags(fs *flag.FlagSet, o *scanOpts) {
@@ -140,7 +142,7 @@ func registerScanFlags(fs *flag.FlagSet, o *scanOpts) {
 	fs.IntVar(&o.concurrency, "concurrency", 4, "number of concurrent file parsers")
 
 	fs.StringVar(&o.exposureCatalog, "exposure-catalog", "",
-		"path to a JSON exposure catalog file, or a directory containing one or more *.json catalogs (merged non-recursively). Matches emit record_type=finding alongside packages. Matching is by exact (ecosystem, normalized_name, version); an entry with versions [\"*\"] matches any version. The catalog is package-presence criteria only; it is NOT an EDR IOC feed.")
+		"path to a JSON exposure catalog file, or a directory containing one or more *.json catalogs (merged non-recursively). Matches emit record_type=finding alongside packages. Matching requires the same ecosystem and exact version. npm names are case-sensitive; other ecosystems use normalized names. An entry with versions [\"*\"] matches any version. The catalog is package-presence criteria only; it is NOT an EDR IOC feed.")
 	fs.Int64Var(&o.maxCatalogSize, "max-catalog-size", 256*1024*1024,
 		"max bytes to read from any single exposure catalog file (0 = unbounded). Applied per file when --exposure-catalog is a directory.")
 	fs.BoolVar(&o.findingsOnly, "findings-only", false,
@@ -167,6 +169,10 @@ func registerScanFlags(fs *flag.FlagSet, o *scanOpts) {
 	fs.StringVar(&o.deviceIDEnv, "device-id-env", "",
 		"env var holding a stable opaque endpoint/device id (e.g. set by MDM, EDR, or a provisioning script); populates endpoint.device_id when set")
 	fs.StringVar(&o.scanLockDir, "scan-lock-dir", "", "optional lock path in a trusted directory; skip successfully if it already exists")
+
+	fs.BoolVar(&o.quiet, "quiet", false,
+		"suppress routine debug- and info-level stderr diagnostics, including the final scan complete line; warn and error diagnostics, records, scan_summary, and exit codes are unchanged")
+	fs.BoolVar(&o.quiet, "q", false, "shorthand for --quiet")
 }
 
 // runScan executes the scan subcommand. Returns the process exit code.
@@ -204,7 +210,11 @@ func runScan(args []string) int {
 			return 2
 		}
 		if release == nil {
-			fmt.Fprintln(os.Stderr, "another Bumblebee run holds the scan lock; skipping")
+			// A held lock is a routine outcome for overlapping
+			// scheduled runs (exit 0), so treat it like info.
+			if !o.quiet {
+				fmt.Fprintln(os.Stderr, "another Bumblebee run holds the scan lock; skipping")
+			}
 			return 0
 		}
 		defer release()
@@ -254,6 +264,7 @@ func runScan(args []string) int {
 	}
 
 	emitter := output.New(recordsW, os.Stderr, runID)
+	emitter.SetQuiet(o.quiet)
 
 	for _, n := range diagNotes {
 		emitter.Diag("info", "", n)
@@ -291,6 +302,11 @@ func runScan(args []string) int {
 	res, runErr := scanner.Run(ctx, cfg)
 	if runErr != nil {
 		emitter.Diag("error", "", runErr.Error())
+	}
+	if res.TimedOut {
+		// The final "scan complete:" line is info-level and dropped by
+		// --quiet, so surface a timeout as a warn that quiet mode keeps.
+		emitter.Diag("warn", "", fmt.Sprintf("scan stopped at --max-duration %s before the walk finished; results are incomplete", o.maxDuration))
 	}
 
 	exitCode := 0

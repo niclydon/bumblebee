@@ -323,6 +323,87 @@ func TestFindingEvidenceForAnyVersionEntry(t *testing.T) {
 	}
 }
 
+// TestNoFindingForDifferentCaseNPMName reproduces a lockfile entry for
+// the lowercase "orchestrator" scanned against an advisory for the
+// distinct legacy npm package "Orchestrator".
+func TestNoFindingForDifferentCaseNPMName(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "proj", "package-lock.json"),
+		`{"lockfileVersion": 1, "dependencies": {"orchestrator": {"version": "0.3.8"}}}`)
+
+	cat, err := exposure.Parse([]byte(`{"schema_version":"0.2.0","entries":[
+		{"id":"MAL-2025-28475","ecosystem":"npm","package":"Orchestrator","versions":["*"],"severity":"critical"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Run(context.Background(), Config{
+		Profile:     model.ProfileDeep,
+		Roots:       []Root{{Path: root, Kind: model.RootKindDeepHome}},
+		MaxFileSize: 1 << 20,
+		Concurrency: 1,
+		Catalog:     cat,
+		BaseRecord: model.Record{
+			SchemaVersion:  model.SchemaVersion,
+			ScannerName:    model.ScannerName,
+			ScannerVersion: "test",
+			RunID:          "run-case",
+			ScanTime:       time.Now().UTC().Format(time.RFC3339Nano),
+		},
+		Emitter: output.New(&bytes.Buffer{}, &bytes.Buffer{}, "run-case"),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.RecordsEmitted != 1 || res.FindingsEmitted != 0 {
+		t.Fatalf("packages=%d findings=%d, want 1 and 0", res.RecordsEmitted, res.FindingsEmitted)
+	}
+}
+
+func TestNPMCaseDistinctPackagesSurviveDedup(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "package-lock.json"), `{
+		"lockfileVersion": 3,
+		"packages": {
+			"node_modules/DemoLib": {"version":"1.0.0"},
+			"node_modules/demolib": {"version":"1.0.0"}
+		}
+	}`)
+	// The lowercase package sorts second, so a normalized-only key loses its finding.
+	cat, err := exposure.Parse([]byte(`{"schema_version":"0.2.0","entries":[
+		{"id":"demo","ecosystem":"npm","package":"demolib","versions":["*"]}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	res, err := Run(context.Background(), Config{
+		Profile:     model.ProfileDeep,
+		Roots:       []Root{{Path: root, Kind: model.RootKindDeepHome}},
+		MaxFileSize: 1 << 20,
+		Concurrency: 1,
+		Catalog:     cat,
+		Emitter:     output.New(&out, &bytes.Buffer{}, "npm-case"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RecordsEmitted != 2 || res.Duplicates != 0 || res.FindingsEmitted != 1 {
+		t.Fatalf("packages=%d duplicates=%d findings=%d, want 2, 0, 1", res.RecordsEmitted, res.Duplicates, res.FindingsEmitted)
+	}
+	dec := json.NewDecoder(&out)
+	for dec.More() {
+		var f model.Finding
+		if err := dec.Decode(&f); err != nil {
+			t.Fatal(err)
+		}
+		if f.RecordType == model.RecordTypeFinding && f.PackageName != "demolib" {
+			t.Fatalf("finding for %q, want demolib", f.PackageName)
+		}
+	}
+}
+
 // TestNoFindingWithoutCatalog verifies that with no catalog wired up,
 // the scanner emits no finding records at all.
 func TestNoFindingWithoutCatalog(t *testing.T) {
